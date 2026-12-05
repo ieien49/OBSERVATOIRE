@@ -2417,7 +2417,10 @@ function isoMerge(geoms) {
   if (feats.length < 2 || typeof turf === 'undefined') return feats;
   try {
     let acc = feats[0];
-    for (let i = 1; i < feats.length; i++) acc = turf.union(acc, feats[i]) || acc;
+    for (let i = 1; i < feats.length; i++) {
+      try { acc = turf.union(acc, feats[i]) || acc; }
+      catch (err) { console.warn('Union ignorée pour un site:', err); }
+    }
     return [acc];
   } catch (err) {
     console.warn('Fusion isochrones impossible:', err);
@@ -2425,8 +2428,13 @@ function isoMerge(geoms) {
   }
 }
 
-async function isoRefresh() {
+async function isoRefreshInner() {
   if (!map) return;
+  if (!map.getPane('isoPane')) {
+    const pane = map.createPane('isoPane');
+    pane.style.zIndex = 420;
+    pane.style.pointerEvents = 'none';
+  }
   const s = isoState();
   const run = ++isoRun;
   isoClear();
@@ -2484,13 +2492,6 @@ async function isoRefresh() {
 
   if (run !== isoRun) return;
 
-  // Panneau isoPane
-  if (!map.getPane('isoPane')) {
-    const pane = map.createPane('isoPane');
-    pane.style.zIndex = 420;
-    pane.style.pointerEvents = 'none';
-  }
-
   // Légende
   const profileLabel = s.profile === 'car' ? 'voiture' : s.profile === 'pedestrian' ? 'à pied' : 'à vélo';
   const legendEl = document.getElementById('iso-legend');
@@ -2509,6 +2510,14 @@ async function isoRefresh() {
     (totalFails ? ' · ' + totalFails + ' échec' + (totalFails > 1 ? 's' : '') : ''),
     totalFails > 0
   );
+}
+
+async function isoRefresh() {
+  try { await isoRefreshInner(); }
+  catch (err) {
+    console.error('Isochrones:', err);
+    isoSetStatus('Erreur : ' + err.message, true);
+  }
 }
 
 // ── Simulation (clic carte) ──
@@ -2546,7 +2555,9 @@ function isoToggleSimulation() {
 function isoExportGeoJSON() {
   if (!isoLayer) { alert('Aucune isochrone à exporter.'); return; }
   const geojson = { type: 'FeatureCollection', features: [] };
-  isoLayer.eachLayer(l => { if (l.feature) geojson.features.push(l.feature); });
+  isoLayer.eachLayer(group => {
+    if (group.eachLayer) group.eachLayer(l => { if (l.feature) geojson.features.push(l.feature); });
+  });
   if (!geojson.features.length) { alert('Aucune géométrie trouvée.'); return; }
   const blob = new Blob([JSON.stringify(geojson, null, 2)], { type: 'application/geo+json' });
   const a = document.createElement('a');
