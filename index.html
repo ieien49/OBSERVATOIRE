@@ -1406,6 +1406,25 @@ table.freq-table tr.freq-grp-head td.freq-col-nom { padding-top: 7px; }
     #print-root .view-repondeur-msg { font-size: 11px; line-height: 1.35; }
     #print-root .view-site-row { padding: 3px 0; font-size: 11.5px; }
   }
+.iso-band-row { display: flex; flex-wrap: wrap; gap: 3px 10px; font-size: 11.5px; }
+.iso-band-row label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+.iso-actions { display: flex; gap: 5px; flex-wrap: wrap; }
+.iso-btn {
+  padding: 4px 9px; border: 1px solid var(--border); border-radius: 6px;
+  background: #fff; font-size: 11px; cursor: pointer; color: var(--text-soft);
+  transition: all .15s; display: inline-flex; align-items: center; gap: 4px;
+}
+.iso-btn:hover { border-color: var(--blue); color: var(--blue); background: var(--blue-light); }
+.iso-btn.active-sim { border-color: #f97316; color: #f97316; background: #fff7ed; }
+.iso-legend {
+  position: absolute; bottom: 28px; left: 10px; z-index: 1000;
+  background: #fff; border: 1px solid var(--border); border-radius: 8px;
+  padding: 10px 14px; font-size: 11px; box-shadow: var(--shadow); display: none;
+}
+.iso-legend-title { font-weight: 700; margin-bottom: 5px; font-size: 11.5px; }
+.iso-legend-item { display: flex; align-items: center; gap: 7px; margin-bottom: 3px; }
+.iso-legend-swatch { width: 16px; height: 11px; border-radius: 2px; flex-shrink: 0; }
+  
 </style>
 </head>
 <body>
@@ -1508,26 +1527,33 @@ table.freq-table tr.freq-grp-head td.freq-col-nom { padding-top: 7px; }
     <div class="map-container">
       <div id="map"></div>
       <div class="iso-ctrl" id="iso-ctrl">
-        <label class="iso-row"><input type="checkbox" id="iso-on" onchange="isoOptionsChanged()"> <b>Isochrones</b></label>
-        <div id="iso-opts">
-          <select id="iso-scope" onchange="isoOptionsChanged()">
-            <option value="sel">Site sélectionné</option>
-            <option value="all">Sites affichés (cumul)</option>
-          </select>
-          <div class="iso-row">
-            <select id="iso-min" onchange="isoOptionsChanged()">
-              <option value="10">10 min</option>
-              <option value="20" selected>20 min</option>
-              <option value="30">30 min</option>
-            </select>
-            <select id="iso-profile" onchange="isoOptionsChanged()">
-              <option value="car">Voiture</option>
-              <option value="pedestrian">À pied</option>
-            </select>
-          </div>
-          <div id="iso-status"></div>
-        </div>
-      </div>
+  <label class="iso-row"><input type="checkbox" id="iso-on" onchange="isoOptionsChanged()"> <b>Isochrones</b></label>
+  <div id="iso-opts">
+    <select id="iso-scope" onchange="isoOptionsChanged()">
+      <option value="sel">Site sélectionné</option>
+      <option value="all">Sites affichés (cumul)</option>
+    </select>
+    <div class="iso-row">
+      <select id="iso-profile" onchange="isoOptionsChanged()">
+        <option value="car">Voiture</option>
+        <option value="pedestrian">À pied</option>
+        <option value="bicycle">Vélo</option>
+      </select>
+    </div>
+    <div class="iso-band-row">
+      <label><input type="checkbox" id="iso-b10" checked onchange="isoOptionsChanged()"> 10 min</label>
+      <label><input type="checkbox" id="iso-b20" checked onchange="isoOptionsChanged()"> 20 min</label>
+      <label><input type="checkbox" id="iso-b30" checked onchange="isoOptionsChanged()"> 30 min</label>
+    </div>
+    <div class="iso-actions">
+      <button class="iso-btn" id="iso-sim-btn" onclick="isoToggleSimulation()">📍 Simuler</button>
+      <button class="iso-btn" onclick="isoExportGeoJSON()">⬇ GeoJSON</button>
+      <button class="iso-btn" onclick="isoFitBounds()">🔍 Zoom</button>
+    </div>
+    <div id="iso-status"></div>
+  </div>
+</div>
+      <div class="iso-legend" id="iso-legend"></div>
     </div>
     <div class="detail-panel" id="detail-panel">
       <div class="detail-header">
@@ -2276,39 +2302,91 @@ function initMap() {
   const isoEl = document.getElementById('iso-ctrl');
   if (isoEl) { L.DomEvent.disableClickPropagation(isoEl); L.DomEvent.disableScrollPropagation(isoEl); }
 
+  isoLoadPrefs();
+  
   renderMarkers();
 }
 
-// ── ISOCHRONES (API Géoplateforme IGN, resource bdtopo-valhalla) ──
+// ── ISOCHRONES (API Géoplateforme IGN, resource bdtopo-valhalla) — MULTI-BANDES ──
 const ISO_URL = 'https://data.geopf.fr/navigation/isochrone';
-const ISO_MAX_SITES = 40;     // garde-fou en mode "sites affichés"
-const ISO_CONCURRENCY = 4;    // appels simultanés max
-const isoCache = {};          // mémoire de session uniquement
+const ISO_MAX_SITES = 40;
+const ISO_CONCURRENCY = 4;
+const isoCache = {};
 let isoLayer = null, isoTimer = null, isoRun = 0;
+let isoSimPoint = null;
+let isoSimMarker = null;
+
+const ISO_BANDS = [
+  { min: 10, color: '#1e22ae', fillOpacity: 0.35, weight: 1.5 },
+  { min: 20, color: '#4f46e5', fillOpacity: 0.22, weight: 1.2 },
+  { min: 30, color: '#818cf8', fillOpacity: 0.12, weight: 1.0 },
+];
 
 function isoState() {
   return {
     on: document.getElementById('iso-on').checked,
     scope: document.getElementById('iso-scope').value,
-    minutes: +document.getElementById('iso-min').value,
     profile: document.getElementById('iso-profile').value
   };
 }
+
+function isoGetBands() {
+  return ISO_BANDS.filter(b => document.getElementById('iso-b' + b.min).checked);
+}
+
 function isoSetStatus(msg, isErr) {
   const el = document.getElementById('iso-status');
   if (!el) return;
   el.textContent = msg || '';
   el.classList.toggle('err', !!isErr);
 }
-function isoClear() { if (isoLayer && map) { map.removeLayer(isoLayer); } isoLayer = null; }
+
+function isoClear() {
+  if (isoLayer && map) map.removeLayer(isoLayer);
+  isoLayer = null;
+  document.getElementById('iso-legend').style.display = 'none';
+}
+
 function isoOptionsChanged() {
   document.getElementById('iso-opts').style.display = document.getElementById('iso-on').checked ? 'flex' : 'none';
+  isoSavePrefs();
   isoScheduleRefresh();
 }
+
+// Persistance des réglages isochrones
+function isoSavePrefs() {
+  try {
+    const prefs = {
+      on: document.getElementById('iso-on').checked,
+      scope: document.getElementById('iso-scope').value,
+      profile: document.getElementById('iso-profile').value,
+      b10: document.getElementById('iso-b10').checked,
+      b20: document.getElementById('iso-b20').checked,
+      b30: document.getElementById('iso-b30').checked,
+    };
+    localStorage.setItem('opu_iso_prefs', JSON.stringify(prefs));
+  } catch(e) {}
+}
+function isoLoadPrefs() {
+  try {
+    const raw = localStorage.getItem('opu_iso_prefs');
+    if (!raw) return;
+    const p = JSON.parse(raw);
+    document.getElementById('iso-on').checked = p.on || false;
+    document.getElementById('iso-scope').value = p.scope || 'all';
+    document.getElementById('iso-profile').value = p.profile || 'car';
+    document.getElementById('iso-b10').checked = p.b10 !== false;
+    document.getElementById('iso-b20').checked = p.b20 !== false;
+    document.getElementById('iso-b30').checked = p.b30 !== false;
+    document.getElementById('iso-opts').style.display = p.on ? 'flex' : 'none';
+  } catch(e) {}
+}
+
 function isoScheduleRefresh() {
   clearTimeout(isoTimer);
   isoTimer = setTimeout(isoRefresh, 150);
 }
+
 function isoExtractGeom(d) {
   if (!d) return null;
   if (d.geometry && d.geometry.type) return d.geometry;
@@ -2317,6 +2395,7 @@ function isoExtractGeom(d) {
   if (d.type === 'Polygon' || d.type === 'MultiPolygon') return d;
   return null;
 }
+
 async function isoFetch(e, profile, minutes) {
   const key = [e._id, e.lat, e.long, profile, minutes].join('|');
   if (isoCache[key]) return isoCache[key];
@@ -2328,10 +2407,11 @@ async function isoFetch(e, profile, minutes) {
   const r = await fetch(ISO_URL + '?' + params.toString());
   if (!r.ok) throw new Error('HTTP ' + r.status);
   const g = isoExtractGeom(await r.json());
-  if (!g) throw new Error('géométrie absente de la réponse');
+  if (!g) throw new Error('géométrie absente');
   isoCache[key] = g;
   return g;
 }
+
 function isoMerge(geoms) {
   const feats = geoms.map(g => ({ type: 'Feature', properties: {}, geometry: g }));
   if (feats.length < 2 || typeof turf === 'undefined') return feats;
@@ -2340,10 +2420,11 @@ function isoMerge(geoms) {
     for (let i = 1; i < feats.length; i++) acc = turf.union(acc, feats[i]) || acc;
     return [acc];
   } catch (err) {
-    console.warn('Fusion isochrones impossible, affichage séparé :', err);
+    console.warn('Fusion isochrones impossible:', err);
     return feats;
   }
 }
+
 async function isoRefresh() {
   if (!map) return;
   const s = isoState();
@@ -2351,50 +2432,136 @@ async function isoRefresh() {
   isoClear();
   if (!s.on) { isoSetStatus(''); return; }
 
+  const bands = isoGetBands();
+  if (!bands.length) { isoSetStatus('Cochez au moins une bande.'); return; }
+
   let sites;
   if (s.scope === 'sel') {
     const e = selectedId != null ? data.find(x => x._id === selectedId) : null;
-    if (!e || !e.lat || !e.long) { isoSetStatus('Sélectionne un site sur la carte ou dans la liste.'); return; }
+    if (!e || !e.lat || !e.long) { isoSetStatus('Sélectionne un site.'); return; }
     sites = [e];
   } else {
     sites = filtered.filter(x => x.lat && x.long);
     if (!sites.length) { isoSetStatus('Aucun site affiché.'); return; }
     if (sites.length > ISO_MAX_SITES) {
-      isoSetStatus(sites.length + ' sites affichés (max ' + ISO_MAX_SITES + '). Affine les filtres.', true);
+      isoSetStatus(sites.length + ' sites (max ' + ISO_MAX_SITES + '). Affine les filtres.', true);
       return;
     }
   }
 
-  isoSetStatus('Calcul en cours…');
-  const geoms = [];
-  let fails = 0, idx = 0;
-  async function worker() {
-    while (idx < sites.length && run === isoRun) {
-      const e = sites[idx++];
-      try { geoms.push(await isoFetch(e, s.profile, s.minutes)); }
-      catch (err) { fails++; console.warn('Isochrone', e.nom, err); }
+  // Ajouter le point simulé
+  if (isoSimPoint) {
+    sites = [...sites, { _id: '__sim__', lat: isoSimPoint.lat, long: isoSimPoint.long, nom: 'Site simulé' }];
+  }
+
+  isoSetStatus('Calcul…');
+  isoLayer = L.layerGroup().addTo(map);
+
+  // Une couche par bande (du plus grand au plus petit pour le z-order)
+  let totalFails = 0;
+  for (const band of bands.slice().sort((a, b) => b.min - a.min)) {
+    const geoms = [];
+    let fails = 0, idx = 0;
+    async function worker() {
+      while (idx < sites.length && run === isoRun) {
+        const e = sites[idx++];
+        try { geoms.push(await isoFetch(e, s.profile, band.min)); }
+        catch (err) { fails++; }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(ISO_CONCURRENCY, sites.length) }, worker));
+    if (run !== isoRun) return;
+    totalFails += fails;
+
+    if (geoms.length) {
+      const merged = isoMerge(geoms);
+      L.geoJSON(merged, {
+        pane: 'isoPane', interactive: false,
+        style: { color: band.color, weight: band.weight, opacity: 0.7, fillColor: band.color, fillOpacity: band.fillOpacity }
+      }).addTo(isoLayer);
     }
   }
-  await Promise.all(Array.from({ length: Math.min(ISO_CONCURRENCY, sites.length) }, worker));
-  if (run !== isoRun) return;   // une demande plus récente a pris le relais
 
-  if (!geoms.length) { isoSetStatus('Service isochrone indisponible (' + fails + ' échec' + (fails > 1 ? 's' : '') + ').', true); return; }
+  if (run !== isoRun) return;
 
+  // Panneau isoPane
   if (!map.getPane('isoPane')) {
     const pane = map.createPane('isoPane');
-    pane.style.zIndex = 420;            // au-dessus du masque, sous le contour du département
+    pane.style.zIndex = 420;
     pane.style.pointerEvents = 'none';
   }
-  isoLayer = L.geoJSON(isoMerge(geoms), {
-    pane: 'isoPane', interactive: false,
-    style: { color: '#1e22ae', weight: 1.5, opacity: 0.8, fillColor: '#1e22ae', fillOpacity: 0.16 }
-  }).addTo(map);
 
-  isoSetStatus(geoms.length + ' site' + (geoms.length > 1 ? 's' : '') + ' · ' + s.minutes + ' min ' +
-    (s.profile === 'car' ? 'en voiture' : 'à pied') +
-    (fails ? ' · ' + fails + ' échec' + (fails > 1 ? 's' : '') : ''), fails > 0);
+  // Légende
+  const profileLabel = s.profile === 'car' ? 'voiture' : s.profile === 'pedestrian' ? 'à pied' : 'à vélo';
+  const legendEl = document.getElementById('iso-legend');
+  legendEl.innerHTML = `<div class="iso-legend-title">Délai d'accès en ${profileLabel}</div>` +
+    bands.slice().reverse().map(b =>
+      `<div class="iso-legend-item"><span class="iso-legend-swatch" style="background:${b.color};opacity:${b.fillOpacity + 0.3};border:1px solid ${b.color}"></span>≤ ${b.min} min</div>`
+    ).join('');
+  legendEl.style.display = 'block';
+
+  // Statut
+  const label = s.profile === 'car' ? 'voiture' : s.profile === 'pedestrian' ? 'à pied' : 'vélo';
+  isoSetStatus(
+    sites.length + ' site' + (sites.length > 1 ? 's' : '') +
+    (isoSimPoint ? ' (dont 1 simulé)' : '') +
+    ' · ' + bands.length + ' bande' + (bands.length > 1 ? 's' : '') + ' · ' + label +
+    (totalFails ? ' · ' + totalFails + ' échec' + (totalFails > 1 ? 's' : '') : ''),
+    totalFails > 0
+  );
 }
 
+// ── Simulation (clic carte) ──
+function isoToggleSimulation() {
+  const btn = document.getElementById('iso-sim-btn');
+  if (isoSimPoint) {
+    // Désactiver
+    isoSimPoint = null;
+    if (isoSimMarker) { map.removeLayer(isoSimMarker); isoSimMarker = null; }
+    btn.classList.remove('active-sim');
+    btn.textContent = '📍 Simuler';
+    isoScheduleRefresh();
+    return;
+  }
+  // Activer : attendre un clic sur la carte
+  btn.classList.add('active-sim');
+  btn.textContent = '✕ Annuler';
+  isoSetStatus('Cliquez sur la carte pour placer le site simulé.');
+  const handler = e => {
+    map.off('click', handler);
+    isoSimPoint = { lat: e.latlng.lat, long: e.latlng.lng };
+    if (isoSimMarker) map.removeLayer(isoSimMarker);
+    isoSimMarker = L.marker([isoSimPoint.lat, isoSimPoint.long], {
+      icon: L.divIcon({
+        html: '<div style="width:18px;height:18px;background:#f97316;border:3px solid white;border-radius:50%;box-shadow:0 2px 6px rgba(0,0,0,.4)"></div>',
+        className: '', iconSize: [24, 24], iconAnchor: [12, 12]
+      })
+    }).addTo(map);
+    isoScheduleRefresh();
+  };
+  map.on('click', handler);
+}
+
+// ── Export GeoJSON ──
+function isoExportGeoJSON() {
+  if (!isoLayer) { alert('Aucune isochrone à exporter.'); return; }
+  const geojson = { type: 'FeatureCollection', features: [] };
+  isoLayer.eachLayer(l => { if (l.feature) geojson.features.push(l.feature); });
+  if (!geojson.features.length) { alert('Aucune géométrie trouvée.'); return; }
+  const blob = new Blob([JSON.stringify(geojson, null, 2)], { type: 'application/geo+json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'isochrones_49_' + new Date().toISOString().slice(0, 10) + '.geojson';
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+// ── Zoom sur les isochrones ──
+function isoFitBounds() {
+  if (!isoLayer) return;
+  const bounds = isoLayer.getBounds();
+  if (bounds.isValid()) map.fitBounds(bounds, { padding: [30, 30] });
+}
 function makeIcon(domaine, selected = false) {
   const color = domaineColor[domaine] || '#6b7280';
   const size = selected ? 20 : 15;
